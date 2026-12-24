@@ -8,6 +8,8 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -65,13 +67,29 @@ class MonitorService : VpnService(), RelayHost {
     private val warned = HashSet<String>()
 
     private val onNetwork = object : ConnectivityManager.NetworkCallback() {
-        override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
-            dns = bestDns(link.dnsServers)
-        }
+        override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) = findDns()
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = findDns()
+        override fun onLost(network: Network) = findDns()
+    }
 
-        override fun onLost(network: Network) {
-            dns = null
-        }
+    /**
+     * Looks up the DNS server of the real network. Android 9 names our own VPN as this app's
+     * default network, and using that would send every lookup back to ourselves.
+     */
+    private fun findDns() {
+        dns = realNetwork()?.let(cm::getLinkProperties)?.let { bestDns(it.dnsServers) }
+        if (dns == null) Log.w(TAG, "no DNS server on the real network")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun realNetwork(): Network? {
+        val active = cm.activeNetwork
+        return cm.allNetworks.mapNotNull { n -> cm.getNetworkCapabilities(n)?.let { n to it } }
+            .filter { (_, c) -> c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+            .maxByOrNull { (n, c) ->
+                (if (n == active) 4 else 0) + (if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 2 else 0) +
+                    (if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) 1 else 0)
+            }?.first
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -94,9 +112,8 @@ class MonitorService : VpnService(), RelayHost {
 
     private fun startUp() {
         Monitor.problem.value = null
-        // This app is kept out of its own VPN, so its active network is the real one.
-        val link = cm.activeNetwork?.let(cm::getLinkProperties)
-        dns = link?.let { bestDns(it.dnsServers) }
+        val link = realNetwork()?.let(cm::getLinkProperties)
+        findDns()
         val builder = Builder().setSession(getString(R.string.app_name)).setMtu(MTU)
             .addAddress("10.111.222.1", 30).addRoute("0.0.0.0", 0).addDnsServer(VIRTUAL_DNS)
             .addDisallowedApplication(packageName)
@@ -115,7 +132,9 @@ class MonitorService : VpnService(), RelayHost {
             it.onInternalError = { e -> Log.e(TAG, "relay error", e) }
             it.start()
         }
-        cm.registerDefaultNetworkCallback(onNetwork)
+        val realNetworks = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        cm.registerNetworkCallback(realNetworks, onNetwork)
         sensors = SensorLog(this, graph.records, graph.names) { graph.sensorsChanged() }.also { it.start() }
         ticker = Executors.newSingleThreadScheduledExecutor().also { it.scheduleWithFixedDelay(::tick, 1, 1, TimeUnit.SECONDS) }
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { s ->

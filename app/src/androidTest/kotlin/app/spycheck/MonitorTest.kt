@@ -27,11 +27,21 @@ class MonitorTest {
 
     /** Loads a page as another user id than ours, so that it goes through the monitor. */
     private fun works(): Boolean {
-        last = shell("sh /data/local/tmp/fetch.sh example.com").trim()
-        return last.endsWith("200")
+        val answer = shell("sh /data/local/tmp/fetch.sh example.com").trim()
+        tries++
+        if (answer.isEmpty()) empty++ else last = answer
+        return answer.endsWith("200")
     }
 
     private var last = ""
+    private var tries = 0
+    private var empty = 0
+
+    /** What a failure message needs: the last answer, and what the monitor saw of it. */
+    private fun state(): String {
+        val seen = graph.history.rows.value.filter { it.uid == 2000 }.joinToString { "${it.destination}:${it.port} n=${it.count} blocked=${it.blockedCount} down=${it.bytesDown}" }
+        return "Last answer: $last. $empty of $tries answers were empty. Blocked now: ${graph.choices.blocked.value.keys}. Monitor saw: $seen"
+    }
 
     @After
     fun stop() {
@@ -42,7 +52,7 @@ class MonitorTest {
 
     @Test
     fun trafficIsPassedOnRecordedAndCanBeBlocked() {
-        waitFor("internet on the emulator", 60, { last }) { works() }
+        waitFor("internet on the emulator", 60, ::state) { works() }
         shell("appops set ${app.packageName} ACTIVATE_VPN allow")
         ActivityScenario.launch(MainActivity::class.java).use {
             graph.history.clear()
@@ -52,7 +62,7 @@ class MonitorTest {
             waitFor("monitor to start or fail") { Monitor.running.value || Monitor.lastProblem.value != null }
             assertNull("monitor problem", Monitor.lastProblem.value)
 
-            waitFor("a page through the monitor", 40, { last }) { works() }
+            waitFor("a page through the monitor", 40, ::state) { works() }
             waitFor("the connection in the list") { graph.history.rows.value.any { it.host == "example.com" && it.bytesDown > 100 } }
             val row = graph.history.rows.value.first { it.host == "example.com" && it.bytesDown > 100 }
             assertEquals("the right app is named", 2000, row.uid)
@@ -61,12 +71,12 @@ class MonitorTest {
             waitFor("the block to work") { !works() }
             waitFor("the block in the list") { graph.history.rows.value.any { it.uid == 2000 && it.blockedCount > 0 } }
             graph.choices.block(shellApp, false)
-            waitFor("the block to end", 30, { last }) { works() }
+            waitFor("the block to end", 30, ::state) { works() }
 
             MonitorService.stop(app)
             waitFor("monitor to stop") { !Monitor.running.value }
         }
-        waitFor("internet without the monitor", 30, { last }) { works() }
+        waitFor("internet without the monitor", 30, ::state) { works() }
         assertTrue("history is saved", graph.records.connections().any { (name, c) -> name == shellApp && c.host == "example.com" })
     }
 
