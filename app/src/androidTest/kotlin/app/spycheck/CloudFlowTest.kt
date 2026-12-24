@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.testing.WorkManagerTestInitHelper
 import app.spycheck.cloud.ApiException
 import app.spycheck.core.Level
+import app.spycheck.core.cloud.Vault
 import java.net.URL
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -61,7 +62,7 @@ class CloudFlowTest {
         graph.choices.set("trusted", "com.example.trusted", null)
         cloud.login(email, password)
         assertNull("the code does not come from the server", cloud.vault)
-        assertFalse("a wrong code is refused", cloud.enterCode(app.spycheck.core.cloud.Vault.create().code))
+        assertFalse("a wrong code is refused", cloud.enterCode(Vault.create().code))
         assertTrue(cloud.enterCode(code.lowercase()))
         cloud.restore(cloud.backups().single().id)
         assertEquals("SIGNATURE", graph.choices.trusted.value["com.example.trusted"])
