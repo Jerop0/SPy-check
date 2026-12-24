@@ -8,10 +8,10 @@ fun shell(command: String): String =
     ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command))
         .use { it.readBytes().decodeToString() }
 
-fun waitFor(what: String, seconds: Int = 30, condition: () -> Boolean) {
+fun waitFor(what: String, seconds: Int = 30, detail: () -> String = { "" }, condition: () -> Boolean) {
     val end = System.currentTimeMillis() + seconds * 1000L
     while (!condition()) {
-        if (System.currentTimeMillis() > end) throw AssertionError("Timed out waiting for: $what")
+        if (System.currentTimeMillis() > end) throw AssertionError("Timed out waiting for: $what. ${detail().replace('\n', ' ')}")
         Thread.sleep(200)
     }
 }

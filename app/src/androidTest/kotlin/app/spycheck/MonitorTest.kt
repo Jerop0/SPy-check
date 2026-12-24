@@ -1,5 +1,6 @@
 package app.spycheck
 
+import android.net.VpnService
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,6 +13,7 @@ import app.spycheck.scan.DeviceChecks
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,7 +26,12 @@ class MonitorTest {
     private val shellApp = graph.names.packageOf(2000)
 
     /** Loads a page as another user id than ours, so that it goes through the monitor. */
-    private fun fetch(host: String) = shell("sh /data/local/tmp/fetch.sh $host").trim()
+    private fun works(): Boolean {
+        last = shell("sh /data/local/tmp/fetch.sh example.com").trim()
+        return last.endsWith("200")
+    }
+
+    private var last = ""
 
     @After
     fun stop() {
@@ -35,29 +42,31 @@ class MonitorTest {
 
     @Test
     fun trafficIsPassedOnRecordedAndCanBeBlocked() {
-        waitFor("internet on the emulator", 60) { fetch("example.com") == "200" }
+        waitFor("internet on the emulator", 60, { last }) { works() }
         shell("appops set ${app.packageName} ACTIVATE_VPN allow")
         ActivityScenario.launch(MainActivity::class.java).use {
             graph.history.clear()
+            // As in the app: Android accepts a VPN only after this call. Null means that it is allowed.
+            assertNull("VPN permission", VpnService.prepare(app))
             MonitorService.start(app)
-            waitFor("monitor to start") { Monitor.running.value }
-            assertEquals(null, Monitor.lastProblem.value)
+            waitFor("monitor to start or fail") { Monitor.running.value || Monitor.lastProblem.value != null }
+            assertNull("monitor problem", Monitor.lastProblem.value)
 
-            waitFor("a page through the monitor", 40) { fetch("example.com") == "200" }
+            waitFor("a page through the monitor", 40, { last }) { works() }
             waitFor("the connection in the list") { graph.history.rows.value.any { it.host == "example.com" && it.bytesDown > 100 } }
             val row = graph.history.rows.value.first { it.host == "example.com" && it.bytesDown > 100 }
             assertEquals("the right app is named", 2000, row.uid)
 
             graph.choices.block(shellApp, true)
-            waitFor("the block to work") { fetch("example.com") != "200" }
+            waitFor("the block to work") { !works() }
             waitFor("the block in the list") { graph.history.rows.value.any { it.uid == 2000 && it.blockedCount > 0 } }
             graph.choices.block(shellApp, false)
-            waitFor("the block to end") { fetch("example.com") == "200" }
+            waitFor("the block to end", 30, { last }) { works() }
 
             MonitorService.stop(app)
             waitFor("monitor to stop") { !Monitor.running.value }
         }
-        waitFor("internet without the monitor") { fetch("example.com") == "200" }
+        waitFor("internet without the monitor", 30, { last }) { works() }
         assertTrue("history is saved", graph.records.connections().any { (name, c) -> name == shellApp && c.host == "example.com" })
     }
 
