@@ -1,6 +1,7 @@
 package app.spycheck
 
 import android.net.VpnService
+import android.os.Build
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -27,10 +28,12 @@ class MonitorTest {
 
     /** Loads a page as another user id than ours, so that it goes through the monitor. */
     private fun works(): Boolean {
-        val answer = shell("sh /data/local/tmp/fetch.sh example.com").trim()
+        val answer = shell(
+            if (Build.VERSION.SDK_INT >= 29) "curl -sS -m 10 -o /dev/null -w %{http_code} http://example.com/" else "sh /data/local/tmp/fetch.sh example.com",
+        ).trim()
         tries++
         if (answer.isEmpty()) empty++ else last = answer
-        return answer.endsWith("200")
+        return answer.startsWith("200")
     }
 
     private var last = ""
