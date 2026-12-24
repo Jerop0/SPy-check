@@ -259,7 +259,9 @@ class MonitorService : VpnService(), RelayHost {
         private const val ACTION_STOP = "app.spycheck.STOP"
         private const val NOTIFICATION = 1
         private const val MTU = 1500
-        private const val VIRTUAL_DNS = "10.111.222.2"
+
+        /** Where apps send name lookups while the monitor runs. It exists only inside the phone. */
+        const val VIRTUAL_DNS = "10.111.222.2"
 
         /** Call only after [VpnService.prepare] returned null, meaning that the user agreed. */
         fun start(context: Context) {

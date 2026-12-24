@@ -48,6 +48,10 @@ import kotlinx.coroutines.withContext
 
 private class Noted(val connection: Connection, val findings: List<Finding>) {
     val level = findings.maxOfOrNull { it.level } ?: Level.OK
+
+    /** Our own internal address would only worry people, so it is named for what it does. */
+    val isLookup = connection.ip == MonitorService.VIRTUAL_DNS
+    val name = if (isLookup) "Name lookups (DNS)" else connection.destination
 }
 
 private class Talker(val app: String, val label: String, val rows: List<Noted>) {
@@ -73,7 +77,7 @@ fun NetworkScreen(open: (String) -> Unit) {
         }
     }
     val q = query.trim()
-    val shown = if (q.isEmpty()) talkers else talkers.filter { t -> t.label.contains(q, true) || t.rows.any { it.connection.destination.contains(q, true) } }
+    val shown = if (q.isEmpty()) talkers else talkers.filter { t -> t.label.contains(q, true) || t.rows.any { it.name.contains(q, true) } }
 
     Page("Connections") {
         item { MonitorPanel(running) }
@@ -86,7 +90,10 @@ fun NetworkScreen(open: (String) -> Unit) {
             Line(
                 t.label,
                 when (t.level) {
-                    Level.OK -> many(t.rows.size, "server") + ", latest " + t.rows.maxBy { it.connection.lastSeen }.connection.destination
+                    Level.OK -> {
+                        val servers = t.rows.filter { !it.isLookup }
+                        if (servers.isEmpty()) "Only name lookups so far" else many(servers.size, "server") + ", latest " + servers.maxBy { it.connection.lastSeen }.name
+                    }
                     else -> top.findings.first { it.level == t.level }.title
                 },
                 t.level, app = t.app, end = ago(t.last), onClick = { open("net/${t.app}") },
@@ -139,7 +146,7 @@ fun AppConnectionsScreen(app: String, open: (String) -> Unit, back: () -> Unit) 
     Page(graph.names.label(app), back) {
         item {
             Column(Modifier.padding(horizontal = edge), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Soft(if (rows.isEmpty()) "No connections seen. Only connections made while the monitor is on are listed." else many(rows.size, "server") + ". Sent ${context.size(rows.sumOf { it.connection.bytesUp })}, received ${context.size(rows.sumOf { it.connection.bytesDown })}.")
+                Soft(if (rows.isEmpty()) "No connections seen. Only connections made while the monitor is on are listed." else many(rows.count { !it.isLookup }, "server") + ". Sent ${context.size(rows.sumOf { it.connection.bytesUp })}, received ${context.size(rows.sumOf { it.connection.bytesDown })}.")
                 if (installed) Second("About this app") { open("app/$app") }
             }
         }
@@ -150,9 +157,9 @@ fun AppConnectionsScreen(app: String, open: (String) -> Unit, back: () -> Unit) 
                 add("sent ${context.size(c.bytesUp)}, received ${context.size(c.bytesDown)}")
                 if (c.screenOffCount > 0) add("${c.screenOffCount} with the screen off")
                 if (c.blockedCount > 0) add("${c.blockedCount} blocked")
-                add(if (ConnectionRules.isLocal(c.ip)) "in your own network" else "${c.ip} port ${c.port} ${if (c.tcp) "TCP" else "UDP"}")
+                add(if (n.isLookup) "asks which address belongs to a name" else if (ConnectionRules.isLocal(c.ip)) "in your own network" else "${c.ip} port ${c.port} ${if (c.tcp) "TCP" else "UDP"}")
             }
-            Line(c.destination, facts.joinToString("\n"), n.level) {
+            Line(n.name, facts.joinToString("\n"), n.level) {
                 for (f in n.findings) Text("${f.title}. ${f.detail}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium, color = f.level.color())
             }
         }
