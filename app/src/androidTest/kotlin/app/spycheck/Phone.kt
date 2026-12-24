@@ -1,17 +1,12 @@
 package app.spycheck
 
-import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 
-/** Runs a command as the adb shell user, which is a different "app" than the one under test. */
-fun shell(command: String): String {
-    val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-    fun read(fd: ParcelFileDescriptor) = ParcelFileDescriptor.AutoCloseInputStream(fd).use { it.readBytes().decodeToString() }
-    if (Build.VERSION.SDK_INT < 34) return read(automation.executeShellCommand(command))
-    val (output, input, errors) = automation.executeShellCommandRwe(command)
-    input.close()
-    return read(output) + read(errors)
+/** Runs a command as the adb shell user and waits for it. Its output is not reliable on Android 14. */
+fun shell(command: String) {
+    val fd = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)
+    ParcelFileDescriptor.AutoCloseInputStream(fd).use { it.readBytes() }
 }
 
 fun waitFor(what: String, seconds: Int = 30, detail: () -> String = { "" }, condition: () -> Boolean) {

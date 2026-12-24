@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application>
+        <!-- Runs in the test package's own process and user id: the "other app" that gets monitored. -->
+        <provider
+            android:name="app.spycheck.FetchProvider"
+            android:authorities="app.spycheck.test.fetch"
+            android:exported="true" />
+    </application>
+</manifest>
