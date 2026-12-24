@@ -1,0 +1,257 @@
+name: Build, test, release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main
+  cancel-in-progress: false
+
+env:
+  SPYCHECK_API_URL: ${{ vars.SPYCHECK_API_URL }}
+  FIREBASE_APP_ID: ${{ vars.FIREBASE_APP_ID }}
+  FIREBASE_API_KEY: ${{ vars.FIREBASE_API_KEY }}
+  FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+  FIREBASE_SENDER_ID: ${{ vars.FIREBASE_SENDER_ID }}
+  PLAY_CLOUD_PROJECT: ${{ vars.PLAY_CLOUD_PROJECT }}
+  VERSION_CODE: ${{ github.run_number }}
+
+jobs:
+  server:
+    name: Server tests and image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: spycheck_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, cache: npm, cache-dependency-path: server/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+        working-directory: server
+      - name: Type check
+        run: ../tools/ci.sh npm run typecheck
+        working-directory: server
+        env: { CI_TITLE: Server types }
+      - name: Tests
+        run: ../tools/ci.sh npm test
+        working-directory: server
+        env:
+          CI_TITLE: Server tests
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/spycheck_test
+      - name: Build the image
+        run: CI_TITLE="Server image" tools/ci.sh docker build -t "spycheck-server:$GITHUB_SHA" server
+      - name: Deploy it to a throwaway copy of the real setup
+        env: { CI_TITLE: Deployment files }
+        run: |
+          mkdir try && cp deploy/compose.yml deploy/deploy.sh try/
+          printf 'POSTGRES_PASSWORD=%s\nAPP_SECRET=%s\nPUBLIC_URL=https://spycheck.example\nSPYCHECK_PORT=8787\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > try/.env
+          tools/ci.sh try/deploy.sh "$GITHUB_SHA"
+          curl -fsS http://127.0.0.1:8787/health
+          curl -fsS http://127.0.0.1:8787/privacy | grep -q SpyCheck
+          SPYCHECK_TAG=$GITHUB_SHA docker compose -f try/compose.yml --env-file try/.env down -v
+      - run: docker save "spycheck-server:$GITHUB_SHA" | gzip > server-image.tar.gz
+      - uses: actions/upload-artifact@v6
+        with: { name: server-image, path: server-image.tar.gz, retention-days: 7 }
+
+  core:
+    name: Detection, relay and encryption tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Unit tests
+        run: CI_TITLE="Core tests" tools/ci.sh ./gradlew :core:test --console=plain
+      - name: Relay against the Linux network stack
+        env: { CI_TITLE: Relay test }
+        run: |
+          sudo pip3 install --quiet --break-system-packages pyroute2
+          cp=$(./gradlew -q :core:harnessClasspath | sed -n 's/^CLASSPATH=//p')
+          for loss in 0 2; do tools/ci.sh timeout 240 sudo env "PATH=$PATH" python3 -u tools/tun_test.py "$cp" $loss; done
+
+  app:
+    name: Build the app
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Signing key
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 -d > release.jks
+            printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+            echo signed=true >> "$GITHUB_OUTPUT"
+          else
+            echo signed=false >> "$GITHUB_OUTPUT"
+            echo "::notice title=Test signature::ANDROID_KEYSTORE_BASE64 is not set, so the APK is signed with a throwaway key. See docs/SETUP.md."
+          fi
+      - name: Build
+        run: CI_TITLE="App build" tools/ci.sh ./gradlew :app:assembleRelease :app:bundleRelease --console=plain
+      - name: Lint
+        run: CI_TITLE="App lint" tools/ci.sh ./gradlew :app:lintRelease --console=plain
+      - name: Check the signature
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk SpyCheck.apk
+          cp app/build/outputs/bundle/release/app-release.aab SpyCheck.aab
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs SpyCheck.apk
+          sha256sum SpyCheck.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with: { name: app, path: "SpyCheck.*\nSHA256SUMS\napp/build/outputs/mapping/release/mapping.txt" }
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: lint, path: app/build/reports/lint-results-*.html, if-no-files-found: ignore }
+
+  device:
+    name: Tests on Android (API ${{ matrix.api }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [28, 34]
+    env:
+      SPYCHECK_API_URL: http://10.0.2.2:8080
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: spycheck }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout 3s --health-retries 20
+      mail:
+        image: axllent/mailpit:latest
+        ports: ["1025:1025", "8025:8025"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Start the server
+        working-directory: server
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/spycheck
+          APP_SECRET: only-for-this-test-only-for-this-test
+          PUBLIC_URL: http://10.0.2.2:8080
+          SMTP_URL: smtp://127.0.0.1:1025
+          REQUIRE_SUBSCRIPTION: "false"
+        run: |
+          npm ci --omit=dev --no-audit --no-fund
+          nohup node src/main.ts > ../server.log 2>&1 &
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8080/health && exit 0; sleep 1; done
+          cat ../server.log; exit 1
+      - name: Build the app and its tests
+        run: CI_TITLE="Device test build" tools/ci.sh ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+      - name: Allow hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: tools/device_test.sh
+      - if: failure()
+        run: tail -n 50 server.log
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: "screens-${{ matrix.api }}", path: shots, if-no-files-found: ignore }
+
+  release:
+    name: Publish the release
+    needs: [server, core, app, device]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SIGNED: ${{ needs.app.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with: { name: app }
+      - uses: actions/download-artifact@v7
+        with: { name: screens-34, path: screens }
+      - name: Create the release
+        run: |
+          (cd screens && zip -q ../screenshots.zip ./*.png)
+          tag="v1.0.0-build.$GITHUB_RUN_NUMBER"
+          if [ "$SIGNED" = true ]; then kind=--latest; note="Signed with the release key."; else kind=--prerelease; note="Test build, signed with a throwaway key. You must uninstall it before you can install the next version."; fi
+          gh release create "$tag" SpyCheck.apk SHA256SUMS screenshots.zip --target "$GITHUB_SHA" --title "SpyCheck 1.0.0 (build $GITHUB_RUN_NUMBER)" $kind --notes "$note
+
+          Download SpyCheck.apk on your phone and open it. Android 8 or newer."
+      - name: Send to Google Play
+        env:
+          PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+          PLAY_TRACK: ${{ vars.PLAY_TRACK }}
+          PLAY_RELEASE_STATUS: ${{ vars.PLAY_RELEASE_STATUS }}
+        run: |
+          if [ -z "$PLAY_SERVICE_ACCOUNT" ] || [ "$SIGNED" != true ]; then echo "::notice title=Google Play::Skipped. Set PLAY_SERVICE_ACCOUNT and the signing key first."; exit 0; fi
+          node tools/play_upload.mjs SpyCheck.aab
+
+  deploy:
+    name: Deploy to the server
+    needs: [server, core, app, device]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Look for the settings
+        id: settings
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          SERVER_ENV: ${{ secrets.SERVER_ENV }}
+        run: |
+          missing=
+          for name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS SERVER_ENV; do [ -n "${!name}" ] || missing="$missing $name"; done
+          if [ -n "$missing" ]; then echo "::notice title=Not deployed::Missing secrets:$missing. See docs/SETUP.md."; echo ready=false >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo ready=true >> "$GITHUB_OUTPUT"
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id; printf '%s\n' "$SERVER_ENV" > server.env)
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/id\n  IdentitiesOnly yes\n' "$VPS_HOST" "$VPS_USER" "${{ vars.VPS_PORT || '22' }}" > ~/.ssh/config
+      - if: steps.settings.outputs.ready == 'true'
+        uses: actions/checkout@v6
+        with: { path: repo }
+      - if: steps.settings.outputs.ready == 'true'
+        uses: actions/download-artifact@v7
+        with: { name: server-image }
+      - name: Load the image and switch over
+        if: steps.settings.outputs.ready == 'true'
+        run: |
+          ssh vps 'mkdir -p -m 700 ~/spycheck'
+          scp -p server.env vps:spycheck/.env
+          scp repo/deploy/compose.yml repo/deploy/deploy.sh vps:spycheck/
+          ssh vps 'gunzip | docker load' < server-image.tar.gz
+          ssh vps "sh ~/spycheck/deploy.sh $GITHUB_SHA"
+      - if: always()
+        run: rm -rf ~/.ssh/id server.env

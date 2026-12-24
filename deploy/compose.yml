@@ -1,0 +1,65 @@
+# SpyCheck on a shared server. Everything here has its own project name, network, database
+# container, volumes and limits, so it cannot touch other projects on the machine.
+name: spycheck
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: spycheck
+      POSTGRES_DB: spycheck
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [db:/var/lib/postgresql/data]
+    networks: [private] # no port on the machine, no internet
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U spycheck -d spycheck]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  server:
+    image: spycheck-server:${SPYCHECK_TAG:?set by deploy.sh}
+    pull_policy: never # images come from GitHub Actions; nothing is built here
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgres://spycheck:${POSTGRES_PASSWORD}@db:5432/spycheck
+      PORT: "8080"
+    ports: ["127.0.0.1:${SPYCHECK_PORT:-8787}:8080"] # reached through your existing web server only
+    networks: [private, outside]
+    mem_limit: 512m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [backups:/backups]
+    networks: [private]
+    mem_limit: 128m
+    # One dump a day; each weekday overwrites the one from the week before.
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          pg_dump -h db -U spycheck -Fc spycheck > /backups/new.dump && mv /backups/new.dump "/backups/$$(date +%u).dump"
+          sleep 86400
+        done
+
+networks:
+  private: { internal: true }
+  outside: {}
+
+volumes:
+  db: {}
+  backups: {}
